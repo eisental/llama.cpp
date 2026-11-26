@@ -663,13 +663,28 @@ public:
         bool res = true;
         res &= pool_idxs->ne[1] == n_pool(n_kv_pad, params.cparams.n_seq_max, kpool);
         res &= tail_idxs->ne[1] == params.ubatch.n_tokens;
+        res &= n_kv == n_kv_pad;
         res &= n_new == mctx->get_n_kpool_new();
+        res &= n_group == sel_group(params.cparams, params.ubatch);
         return res;
     }
 
     // every cell can start a padded pool, plus one misaligned pool per sequence
     static int64_t n_pool(uint32_t n_kv_pad, uint32_t n_seq_max, uint32_t kpool) {
         return n_kv_pad/kpool + n_seq_max;
+    }
+
+    // one whole tile per group, so a list has the same size at every group count
+    static int64_t n_sel_rows(int64_t n_sel, int64_t n_group) {
+        return n_group*GGML_PAD(n_sel, 256);
+    }
+
+    // tokens per cell list, 0 for the n_kv-wide mask
+    static int64_t sel_group(const llama_cparams & cparams, const llama_ubatch & ubatch) {
+        if (!cparams.flash_attn || !cparams.fused_kv_rows || !cparams.fused_top_k_mask) {
+            return 0;
+        }
+        return ubatch.n_tokens <= 8*ubatch.n_seqs_unq && ubatch.n_tokens <= 64 ? 1 : 8;
     }
 
     ggml_tensor * pool_cells    = nullptr; // I32 [n_pool]                  ordinal of each pool's pooled row
@@ -684,7 +699,10 @@ public:
 
     const llama_kv_cache_dsa_context * mctx;
     const uint32_t kpool;
+    int64_t n_sel = 0;
+    int64_t n_kv = 0;
     uint32_t n_new = 0;
+    int64_t n_group = 0; // see sel_group
 };
 
 llama_model_hy_v4_flash::llm_graph_input_pool * llama_model_hy_v4_flash::graph::build_inp_pool(
@@ -714,6 +732,12 @@ llama_model_hy_v4_flash::llm_graph_input_pool * llama_model_hy_v4_flash::graph::
     ggml_build_forward_expand(gf, inp->pool_pos);
     ggml_build_forward_expand(gf, inp->pool_mask);
     ggml_build_forward_expand(gf, inp->tail_idxs);
+
+    const bool tail = hparams.indexer_kpool_select_tail;
+    const int64_t n_top_pool = std::min<int64_t>(n_pool, hparams.indexer_top_k / kpool - tail);
+    inp->n_kv = n_kv_pad;
+    inp->n_sel = kpool*n_top_pool + (tail ? kpool : 0);
+    inp->n_group = llm_graph_input_pool::sel_group(cparams, ubatch);
 
     inp->n_new = mctx_dsa->get_n_kpool_new();
     inp->new_pool_idxs = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, inp->n_new);
@@ -763,7 +787,7 @@ ggml_tensor * llama_model_hy_v4_flash::graph::build_pool_select(
         ggml_tensor * cur, ggml_tensor * qr, ggml_tensor * inp_pos, float freq_base,
         const llama_layer & layer,
         llm_graph_input_attn_k_dsa_iswa * inp_attn, llm_graph_input_pool * inp_pool,
-        ggml_tensor * kq_mask, int il) {
+        ggml_tensor * kq_mask, ggml_tensor ** sel_rows, int il) {
     const auto * inp_dsa  = inp_attn->get_dsa();
     const auto * mctx_dsa = inp_dsa->mctx;
     const auto * mctx_lid = mctx_dsa->get_lid();
@@ -842,6 +866,26 @@ ggml_tensor * llama_model_hy_v4_flash::graph::build_pool_select(
     ggml_tensor * top_k = ggml_top_k(ctx0, score, n_top_pool); // [n_top_pool, n_tokens], unordered
 
     ggml_tensor * tail = hparams.indexer_kpool_select_tail ? inp_pool->tail_idxs : nullptr;
+
+    const int64_t n_group = inp_pool->n_group;
+    if (n_group > 0) {
+        GGML_ASSERT(kpool*n_top_pool + (tail ? tail->ne[0] : 0) == inp_pool->n_sel);
+
+        const int64_t n_res = llm_graph_input_pool::n_sel_rows(inp_pool->n_sel, n_group);
+        const ggml_type type_mask = cparams.flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32;
+
+        *sel_rows = ggml_top_k_rows(ctx0, top_k, score, inp_pool->pool_idxs, tail,
+                inp_pool->n_kv, n_res, n_group, GGML_TYPE_I32);
+        cb(*sel_rows, "indexer_sel_rows", il);
+        res->add_fused_node({LLM_FUSED_OP_FLASH_ATTN_KV_ROWS, *sel_rows, il});
+
+        ggml_tensor * sel = ggml_top_k_rows(ctx0, top_k, score, inp_pool->pool_idxs, tail,
+                inp_pool->n_kv, n_res, n_group, type_mask);
+        cb(sel, "indexer_sel", il);
+        res->add_fused_node({LLM_FUSED_OP_FLASH_ATTN_KV_ROWS, sel, il});
+
+        return sel;
+    }
 
     if (cparams.fused_top_k_mask) {
         // a pick scored -inf (another sequence, a later or unused pool) is dropped
@@ -944,8 +988,9 @@ ggml_tensor * llama_model_hy_v4_flash::graph::build_attention(
         ggml_build_forward_expand(gf, Kcur);
         ggml_build_forward_expand(gf, mctx_mla->cpy_k(ctx0, Kcur, inp_dsa->get_k_idxs_mla(), il));
 
+        ggml_tensor * sel_rows = nullptr;
         ggml_tensor * sel = build_pool_select(cur, qr, inp_pos, freq_base_l, layer,
-                inp_attn, inp_pool, inp_dsa->self_attn_mask_mla.raw, il);
+                inp_attn, inp_pool, inp_dsa->self_attn_mask_mla.raw, &sel_rows, il);
 
         const int64_t n_sel = hparams.indexer_top_k;
 
@@ -953,7 +998,20 @@ ggml_tensor * llama_model_hy_v4_flash::graph::build_attention(
         ggml_tensor * k = mctx_mla->get_k(ctx0, il, n_kv_pad);
         ggml_tensor * v = ggml_view_4d(ctx0, k, kv_lora_rank, k->ne[1], k->ne[2], k->ne[3], k->nb[1], k->nb[2], k->nb[3], 0);
 
-        attn = build_attn_mha(Qcur, k, v, sel, nullptr, nullptr, nullptr, layer.attn_sinks, layer.wv_b, n_sel, kq_scale, il);
+        if (sel_rows) {
+            const int64_t n_group = sel->ne[1]/sel_rows->ne[1];
+            GGML_ASSERT(k->ne[3] == 1 && sel->ne[1] == n_group*sel_rows->ne[1]);
+            sel = ggml_reshape_4d(ctx0, sel, sel->ne[0], n_group, 1, sel_rows->ne[1]);
+            cb(sel, "kq_mask_qsa", il);
+
+            Qcur = ggml_pad(ctx0, Qcur, 0, 0, n_group*sel_rows->ne[1] - n_tokens, 0);
+            cb(Qcur, "q_qsa", il);
+
+            attn = build_attn_mha(Qcur, k, v, sel, sel_rows, nullptr, nullptr, layer.attn_sinks, layer.wv_b, 0, kq_scale, il);
+            attn = ggml_view_2d(ctx0, attn, attn->ne[0], n_tokens, attn->nb[1], 0);
+        } else {
+            attn = build_attn_mha(Qcur, k, v, sel, nullptr, nullptr, nullptr, layer.attn_sinks, layer.wv_b, n_sel, kq_scale, il);
+        }
     }
     cb(attn, "attn_kqv", il);
 
