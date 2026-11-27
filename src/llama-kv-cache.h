@@ -14,6 +14,26 @@ struct llama_model;
 struct llama_context;
 
 //
+// llama_kpool_access
+//
+
+// views onto one indexer cache row: the per-token part, then the persistent pooled key
+// the row width is n_embd * indexer_kpool_row, so the trailing pooled slot starts after n_tok values
+class llama_kpool_access {
+public:
+    llama_kpool_access(ggml_context * ctx, ggml_tensor * k, int64_t n_embd);
+
+    ggml_tensor * gather_key_gate(ggml_tensor * idxs) const;
+    ggml_tensor * scatter_pooled(ggml_tensor * values, ggml_tensor * idxs) const;
+    ggml_tensor * gather_pooled(ggml_tensor * idxs) const;
+
+private:
+    ggml_context * ctx;
+    ggml_tensor  * key_gate;
+    ggml_tensor  * pooled;
+};
+
+//
 // llama_kv_cache
 //
 
@@ -251,12 +271,12 @@ public:
     void set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const;
 
     // pools of kpool consecutive tokens of a sequence, in the order of their positions, for a pooled indexer (hy_v4_flash)
-    // the pools are rebuilt from the cells for every ubatch, so no sequence edit can leave them stale
-    //   pool_idxs [kpool, n_pool]          I32: member cells of each complete pool, cell 0 for an unused one
-    //   pool_pos  [n_pool*n_pos_per_embd]  I32: position of the first member, where the pooled key is rotated
-    //   pool_mask [n_pool, n_tokens]       F16: 0 for a pool of the token's sequence that ends before the token's own pool, else -inf
-    //   tail_idxs [kpool, n_tokens]        I32: cells of the token's own pool, the token's cell for the members it does not have yet
-    void set_input_kpool(ggml_tensor * pool_idxs, ggml_tensor * pool_pos, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
+    //   pool_cells [n_pool]                I32: cell caching each pool's pooled key
+    //   pool_idxs  [kpool, n_pool]         I32: member cells of each complete pool, cell 0 for an unused one
+    //   pool_pos   [n_pool*n_pos_per_embd] I32: position of the first member, where the pooled key is rotated
+    //   pool_mask  [n_pool, n_tokens]      F16: 0 for a pool of the token's sequence that ends before the token's own pool, else -inf
+    //   tail_idxs  [kpool, n_tokens]       I32: cells of the token's own pool, the token's cell for the members it does not have yet
+    void set_input_kpool(ggml_tensor * pool_cells, ggml_tensor * pool_idxs, ggml_tensor * pool_pos, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
             const llama_ubatch * ubatch, const slot_info & sinfo, uint32_t kpool, uint32_t n_kv) const;
     void set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const;
 
@@ -463,7 +483,7 @@ public:
     void set_input_k_shift   (ggml_tensor * dst) const;
     void set_input_attn_mask (const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const;
     void set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const;
-    void set_input_kpool(ggml_tensor * pool_idxs, ggml_tensor * pool_pos, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
+    void set_input_kpool(ggml_tensor * pool_cells, ggml_tensor * pool_idxs, ggml_tensor * pool_pos, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
             const llama_ubatch * ubatch, uint32_t kpool) const;
     void set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const;
 

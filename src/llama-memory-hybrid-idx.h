@@ -134,21 +134,7 @@ private:
 
 class llama_memory_hybrid_idx_context : public llama_memory_hybrid_context {
 public:
-    class kpool_access {
-    public:
-        ggml_tensor * gather_key_gate(ggml_tensor * idxs) const;
-        ggml_tensor * scatter_pooled(ggml_tensor * values, ggml_tensor * idxs) const;
-        ggml_tensor * gather_pooled(ggml_tensor * idxs) const;
-
-    private:
-        friend class llama_memory_hybrid_idx_context;
-
-        kpool_access(ggml_context * ctx, ggml_tensor * k, int64_t n_embd);
-
-        ggml_context * ctx;
-        ggml_tensor  * key_gate;
-        ggml_tensor  * pooled;
-    };
+    using kpool_access = llama_kpool_access;
 
     using slot_info_vec_t = llama_kv_cache::slot_info_vec_t;
 
