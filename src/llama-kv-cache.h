@@ -18,10 +18,11 @@ struct llama_context;
 //
 
 // views onto one indexer cache row: the per-token part, then the persistent pooled key
-// the row width is n_embd * indexer_kpool_row, so the trailing pooled slot starts after n_tok values
+// a compact layout keeps the pooled keys in a separate tensor of rows per pool
 class llama_kpool_access {
 public:
     llama_kpool_access(ggml_context * ctx, ggml_tensor * k, int64_t n_embd);
+    llama_kpool_access(ggml_context * ctx, ggml_tensor * k, ggml_tensor * pooled, int64_t n_embd);
 
     ggml_tensor * gather_key_gate(ggml_tensor * idxs) const;
     ggml_tensor * scatter_pooled(ggml_tensor * values, ggml_tensor * idxs) const;
@@ -189,6 +190,9 @@ public:
     std::vector<uint32_t> get_layer_ids() const;
     ggml_tensor * get_k_storage(int32_t il) const;
 
+    uint32_t get_n_layers() const { return (uint32_t) layers.size(); }
+    int32_t get_layer_idx(int32_t il) const { return map_layer_ids.at(il); }
+
     const llama_kv_cells & get_cells(llama_seq_id seq_id) const;
 
     // The stream holding seq_id's cells.
@@ -271,12 +275,13 @@ public:
     void set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const;
 
     // pools of kpool consecutive tokens of a sequence, in the order of their positions, for a pooled indexer (hy_v4_flash)
-    //   pool_cells [n_pool]                I32: cell caching each pool's pooled key
+    //   pool_cells [n_pool]                I32: ordinal of the row caching each pool's pooled key
     //   pool_idxs  [kpool, n_pool]         I32: member cells of each complete pool, cell 0 for an unused one
     //   pool_pos   [n_pool*n_pos_per_embd] I32: position of the first member, where the pooled key is rotated
     //   pool_mask  [n_pool, n_tokens]      F16: 0 for a pool of the token's sequence that ends before the token's own pool, else -inf
     //   tail_idxs  [kpool, n_tokens]       I32: cells of the token's own pool, the token's cell for the members it does not have yet
     void set_input_kpool(ggml_tensor * pool_cells, ggml_tensor * pool_idxs, ggml_tensor * pool_pos, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
+            ggml_tensor * new_pool_rep, const std::vector<int64_t> & new_rep, uint32_t n_new,
             const llama_ubatch * ubatch, const slot_info & sinfo, uint32_t kpool, uint32_t n_kv) const;
     void set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const;
 
@@ -484,6 +489,7 @@ public:
     void set_input_attn_mask (const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const;
     void set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const;
     void set_input_kpool(ggml_tensor * pool_cells, ggml_tensor * pool_idxs, ggml_tensor * pool_pos, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
+            ggml_tensor * new_pool_rep, const std::vector<int64_t> & new_rep, uint32_t n_new,
             const llama_ubatch * ubatch, uint32_t kpool) const;
     void set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const;
 

@@ -75,6 +75,16 @@ llama_kpool_access::llama_kpool_access(ggml_context * ctx, ggml_tensor * k, int6
     pooled   = ggml_view_2d(ctx, k, n_embd, n_cells, k->nb[1], ggml_row_size(k->type, n_tok));
 }
 
+llama_kpool_access::llama_kpool_access(ggml_context * ctx, ggml_tensor * k, ggml_tensor * pooled_row, int64_t n_embd) : ctx(ctx) {
+    GGML_ASSERT(k->ne[0] == 2*n_embd);
+    GGML_ASSERT(pooled_row->ne[0] == n_embd && pooled_row->ne[2] == 1);
+
+    const int64_t n_cells = k->ne[1]*k->ne[2];
+
+    key_gate = ggml_view_2d(ctx, k, k->ne[0], n_cells, k->nb[1], 0);
+    pooled   = ggml_view_2d(ctx, pooled_row, n_embd, pooled_row->ne[1], pooled_row->nb[1], 0);
+}
+
 ggml_tensor * llama_kpool_access::gather_key_gate(ggml_tensor * idxs) const {
     return ggml_get_rows(ctx, key_gate, idxs);
 }
@@ -2047,6 +2057,7 @@ void llama_kv_cache::set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch 
 }
 
 void llama_kv_cache::set_input_kpool(ggml_tensor * pool_cells, ggml_tensor * pool_idxs, ggml_tensor * pool_pos, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
+        ggml_tensor * new_pool_rep, const std::vector<int64_t> & new_rep, uint32_t n_new,
         const llama_ubatch * ubatch, const slot_info & sinfo, uint32_t kpool, uint32_t n_kv) const {
     GGML_ASSERT(n_stream == 1 && "TODO: support multiple streams");
     GGML_ASSERT(pool_cells->ne[0] == pool_idxs->ne[1]);
@@ -2060,6 +2071,11 @@ void llama_kv_cache::set_input_kpool(ggml_tensor * pool_cells, ggml_tensor * poo
     const int64_t  n_pool   = pool_idxs->ne[1];
     const uint32_t n_planes = hparams.n_pos_per_embd();
     GGML_ASSERT(pool_mask->ne[0] == n_pool && pool_pos->ne[0] == n_pool*n_planes && n_kv <= cells.size());
+    if (new_pool_rep) {
+        GGML_ASSERT(new_pool_rep->ne[0] == (int64_t) new_rep.size());
+        GGML_ASSERT(new_rep.size() <= (size_t) n_pool);
+        GGML_ASSERT(n_new <= new_rep.size());
+    }
 
     // one pool per kpool consecutive tokens of each sequence of the ubatch, in sequence order
     // the order is the position, then the cell: the tokens of an image share their position with M-RoPE
@@ -2127,8 +2143,10 @@ void llama_kv_cache::set_input_kpool(ggml_tensor * pool_cells, ggml_tensor * poo
     std::vector<int32_t> pool_cells_data(n_pool, 0);
     // the pooled key is rotated at the position of its first member, the M-RoPE planes are t, y, x, t
     std::vector<int32_t> pool_pos_data(n_pool*n_planes, 0);
+    std::vector<int32_t> pool_of_rep(cells.size(), -1);
     for (size_t k = 0; k < first.size(); ++k) {
-        pool_cells_data[k] = idxs[(k + 1)*kpool - 1];
+        pool_cells_data[k] = (int32_t) k;
+        pool_of_rep[idxs[(k + 1)*kpool - 1]] = (int32_t) k;
         const llama_pos t = cells.pos_get(first[k]);
         pool_pos_data[k] = t;
         if (n_planes == 4) {
@@ -2161,6 +2179,24 @@ void llama_kv_cache::set_input_kpool(ggml_tensor * pool_cells, ggml_tensor * poo
             const int32_t rm = group*(int32_t) kpool + m;
             tail_idxs_data[i*kpool + m] = rm <= r ? order[s][rm] : (int32_t) sinfo.idxs[0][i];
         }
+    }
+
+    if (new_pool_rep) {
+        std::vector<int64_t> rep_pool(new_rep.size());
+        for (size_t i = 0; i < new_rep.size(); ++i) {
+            if (i < n_new) {
+                const int32_t rep = (int32_t) new_rep[i];
+                GGML_ASSERT(rep >= 0 && (size_t) rep < pool_of_rep.size());
+                GGML_ASSERT(pool_of_rep[rep] >= 0);
+                rep_pool[i] = pool_of_rep[rep];
+            } else {
+                // padding must land on distinct rows that no real pool reads
+                const int64_t k = (int64_t) first.size() + i - n_new;
+                GGML_ASSERT(k < n_pool + n_seq_max);
+                rep_pool[i] = k;
+            }
+        }
+        ggml_backend_tensor_set(new_pool_rep, rep_pool.data(), 0, ggml_nbytes(new_pool_rep));
     }
 
     ggml_backend_tensor_set(pool_cells, pool_cells_data.data(), 0, ggml_nbytes(pool_cells));
@@ -3293,8 +3329,9 @@ void llama_kv_cache_context::set_input_pos_bucket(ggml_tensor * dst, const llama
 }
 
 void llama_kv_cache_context::set_input_kpool(ggml_tensor * pool_cells, ggml_tensor * pool_idxs, ggml_tensor * pool_pos, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
+        ggml_tensor * new_pool_rep, const std::vector<int64_t> & new_rep, uint32_t n_new,
         const llama_ubatch * ubatch, uint32_t kpool) const {
-    kv->set_input_kpool(pool_cells, pool_idxs, pool_pos, pool_mask, tail_idxs, ubatch, sinfos[i_cur], kpool, n_kv);
+    kv->set_input_kpool(pool_cells, pool_idxs, pool_pos, pool_mask, tail_idxs, new_pool_rep, new_rep, n_new, ubatch, sinfos[i_cur], kpool, n_kv);
 }
 
 void llama_kv_cache_context::set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const {

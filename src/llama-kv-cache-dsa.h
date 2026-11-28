@@ -76,6 +76,7 @@ public:
 
     uint32_t get_kpool() const { return kpool; }
     uint32_t get_n_pos_planes() const { return n_pos_planes; }
+    ggml_tensor * get_k_pool() const { return k_pool; }
 
     // pooled keys persist in the lid cache; a sequence edit stales the pools it regroups
     using stale_pos_t = std::array<llama_pos, LLAMA_MAX_SEQ>;
@@ -103,6 +104,10 @@ private:
 
     std::unique_ptr<llama_kv_cache> kv_mla;
     std::unique_ptr<llama_kv_cache> kv_lid;
+
+    // compact pooled keys: [n_idx, n_pool_max, n_lid_layers]
+    llama_memory_bufs bufs_pool;
+    ggml_tensor * k_pool = nullptr;
 
     stale_pos_t kpool_stale = stale_pos_clean();
 };
