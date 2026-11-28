@@ -2,12 +2,14 @@
 
 #include "llama-impl.h"
 #include "llama-batch.h"
+#include "llama-io.h"
 #include "llama-model.h"
 
 #include <algorithm>
 #include <cassert>
 #include <iterator>
 #include <numeric>
+#include <stdexcept>
 
 //
 // llama_kv_cache_dsa
@@ -29,7 +31,8 @@ llama_kv_cache_dsa::llama_kv_cache_dsa(
     const layer_filter_cb & filter_lid,
     const  layer_reuse_cb & reuse) :
     hparams_lid(model.hparams), n_stream(unified ? 1 : n_seq_max),
-    kpool(model.hparams.indexer_kpool), n_pos_planes(model.hparams.n_pos_per_embd()) {
+    kpool(model.hparams.indexer_kpool), n_pos_planes(model.hparams.n_pos_per_embd()),
+    bufs_pool(no_alloc) {
 
     LLAMA_LOG_INFO("%s: creating main KV cache, size = %u cells\n", __func__, kv_size);
 
@@ -47,10 +50,10 @@ llama_kv_cache_dsa::llama_kv_cache_dsa(
     std::fill(hparams_lid.n_head_kv_arr.begin(), hparams_lid.n_head_kv_arr.end(), 1);
     hparams_lid.n_embd_head_k_full = model.hparams.indexer_head_size;
 
-    // a pooled indexer (hy_v4_flash) caches the value and the gate of each token, plus one persistent pooled key
-    // the cached rows carry no position, the pooled key is rotated in the graph, so a K-shift must leave them alone
+    // a pooled indexer (hy_v4_flash) caches the value and the gate of each token
+    // the cached rows carry no position, so a K-shift must leave them alone
     if (model.hparams.indexer_kpool > 0) {
-        hparams_lid.n_embd_head_k_full *= model.hparams.indexer_kpool_row;
+        hparams_lid.n_embd_head_k_full *= model.hparams.indexer_kpool_compact ? 2 : model.hparams.indexer_kpool_row;
         std::fill(hparams_lid.rope_pattern.begin(), hparams_lid.rope_pattern.end(), 0);
     }
 
@@ -63,11 +66,50 @@ llama_kv_cache_dsa::llama_kv_cache_dsa(
             model, no_alloc, hparams_lid, type_k, type_v,
             v_trans, offload, unified, kv_size, n_seq_max,
             n_swa, swa_type, nullptr, filter_lid, nullptr, nullptr, "", true);
+
+    if (model.hparams.indexer_kpool_compact && kpool > 0) {
+        int32_t il_lid = -1;
+        for (uint32_t il = 0; il < model.hparams.n_layer(); ++il) {
+            if (filter_lid && filter_lid(il)) {
+                il_lid = (int32_t) il;
+                break;
+            }
+        }
+        GGML_ASSERT(il_lid >= 0);
+
+        auto * buft = ggml_backend_buffer_get_type(kv_lid->get_k_storage(il_lid)->buffer);
+
+        // one row past the graph's pool count, plus one spare row per sequence for padding writes
+        const uint64_t n_pool_max = uint64_t(kv_size / kpool)*n_seq_max + 1 + n_seq_max;
+        GGML_ASSERT(n_pool_max <= std::numeric_limits<uint32_t>::max());
+
+        ggml_context_ptr ctx_pool { ggml_init({
+                /*.mem_size   =*/ 8u*ggml_tensor_overhead(),
+                /*.mem_buffer =*/ nullptr,
+                /*.no_alloc   =*/ true,
+        }) };
+        GGML_ASSERT(ctx_pool != nullptr);
+
+        k_pool = ggml_new_tensor_3d(ctx_pool.get(), type_k, model.hparams.indexer_head_size, (int64_t) n_pool_max,
+                (int64_t) kv_lid->get_n_layers());
+        ggml_format_name(k_pool, "cache_pooled");
+
+        auto * buf = bufs_pool.emplace(std::move(ctx_pool), buft, "pooled indexer cache");
+
+        LLAMA_LOG_INFO("%s: %10s pooled indexer KV buffer size = %8.2f MiB\n", __func__,
+                ggml_backend_buffer_name(buf), ggml_backend_buffer_get_size(buf)/1024.0/1024.0);
+    }
 }
 
 void llama_kv_cache_dsa::clear(bool data) {
     kv_mla->clear(data);
     kv_lid->clear(data);
+
+    if (data) {
+        for (auto & [ctx, buf] : bufs_pool) {
+            ggml_backend_buffer_clear(buf.get(), 0);
+        }
+    }
 
     if (kpool > 0) {
         kpool_stale_set(-1, 0);
@@ -168,6 +210,9 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache_dsa::memory_breakdow
     for (const auto & buft_size : kv_lid->memory_breakdown()) {
         mb[buft_size.first] += buft_size.second;
     }
+    for (const auto & buft_size : bufs_pool.memory_breakdown()) {
+        mb[buft_size.first] += buft_size.second;
+    }
     return mb;
 }
 
@@ -232,6 +277,15 @@ bool llama_kv_cache_dsa::get_can_shift() const {
 void llama_kv_cache_dsa::state_write(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) const {
     kv_mla->state_write(io, seq_id, flags);
     kv_lid->state_write(io, seq_id, flags);
+
+    if (k_pool != nullptr) {
+        const int32_t type_i = (int32_t) k_pool->type;
+        const int64_t ne[3] = { k_pool->ne[0], k_pool->ne[1], k_pool->ne[2] };
+
+        io.write(&type_i, sizeof(type_i));
+        io.write(ne, sizeof(ne));
+        io.write_tensor(k_pool, 0, ggml_nbytes(k_pool));
+    }
 }
 
 void llama_kv_cache_dsa::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
@@ -239,16 +293,37 @@ void llama_kv_cache_dsa::state_read(llama_io_read_i & io, llama_seq_id seq_id, l
 
     try {
         kv_lid->state_read(io, seq_id, flags);
+
+        if (k_pool != nullptr) {
+            int32_t type_i;
+            int64_t ne[3];
+
+            io.read(&type_i, sizeof(type_i));
+            io.read(ne, sizeof(ne));
+
+            if (type_i != (int32_t) k_pool->type ||
+                ne[0] != k_pool->ne[0] || ne[1] != k_pool->ne[1] || ne[2] != k_pool->ne[2]) {
+                throw std::runtime_error("incompatible pooled indexer cache in state");
+            }
+
+            io.read_tensor(k_pool, 0, ggml_nbytes(k_pool));
+        }
     } catch (...) {
         // the MLA part is already restored - undo it, so that a failed restore leaves nothing behind
         kv_mla->state_clear(seq_id);
+
+        if (k_pool != nullptr) {
+            for (auto & [ctx, buf] : bufs_pool) {
+                ggml_backend_buffer_clear(buf.get(), 0);
+            }
+        }
 
         throw;
     }
 
     if (kpool > 0) {
-        // the restored pooled slots were rotated at the positions in the checkpoint
-        kpool_stale_set(seq_id, 0);
+        // a checkpoint holds pooled rows for every sequence, so every pool must be rebuilt
+        kpool_stale_set(-1, 0);
     }
 }
 
@@ -373,7 +448,16 @@ const llama_kv_cache_context * llama_kv_cache_dsa_context::get_lid()  const {
 llama_kpool_access llama_kv_cache_dsa_context::get_kpool_access(ggml_context * ctx, int32_t il, int64_t n_embd) const {
     GGML_ASSERT(kv != nullptr);
 
-    return llama_kpool_access(ctx, kv->get_lid()->get_k_storage(il), n_embd);
+    ggml_tensor * k = kv->get_lid()->get_k_storage(il);
+    if (kv->get_k_pool() == nullptr) {
+        return llama_kpool_access(ctx, k, n_embd);
+    }
+
+    auto * k_pool = kv->get_k_pool();
+    const int64_t i_layer = kv->get_lid()->get_layer_idx(il);
+    auto * pooled = ggml_view_2d(ctx, k_pool, n_embd, k_pool->ne[1], k_pool->nb[1], i_layer*k_pool->nb[2]);
+
+    return llama_kpool_access(ctx, k, pooled, n_embd);
 }
 
 void llama_kv_cache_dsa_context::kpool_build_state(const llama_ubatch & ubatch) {
@@ -506,16 +590,15 @@ void llama_kv_cache_dsa_context::set_input_kpool(
         const llama_ubatch * ubatch, uint32_t kpool) const {
     GGML_ASSERT(kv != nullptr && get_lid() != nullptr);
 
-    get_lid()->set_input_kpool(pool_cells, pool_idxs, pool_pos, pool_mask, tail_idxs, ubatch, kpool);
-
     const auto & st  = kpool_cur();
     const uint32_t n_planes = kv->get_n_pos_planes();
+
+    get_lid()->set_input_kpool(pool_cells, pool_idxs, pool_pos, pool_mask, tail_idxs, new_pool_rep, st.rep, st.n_new, ubatch, kpool);
 
     GGML_ASSERT(new_pool_idxs->ne[0] == (int64_t) kpool && new_pool_idxs->ne[1] == st.n_new_g);
     GGML_ASSERT(new_pool_rep->ne[0]  == st.n_new_g);
     GGML_ASSERT(new_pool_pos->ne[0]  == (int64_t) n_planes*st.n_new_g);
 
     ggml_backend_tensor_set(new_pool_idxs, st.idxs.data(), 0, ggml_nbytes(new_pool_idxs));
-    ggml_backend_tensor_set(new_pool_rep,  st.rep.data(),  0, ggml_nbytes(new_pool_rep));
     ggml_backend_tensor_set(new_pool_pos,  st.pos.data(),  0, ggml_nbytes(new_pool_pos));
 }

@@ -358,6 +358,8 @@ struct llama_hparams {
     bool     indexer_kpool_select_tail = true;
     // head-size slots per cached indexer row, the last one holds the pooled key
     uint32_t indexer_kpool_row = 3;
+    // store pooled keys in a separate cache instead of a trailing slot of each lid row
+    bool     indexer_kpool_compact = false;
     // pools are consecutive cells in sequence order, not runs of consecutive positions
     bool     indexer_kpool_by_order = false;
     // MSA

@@ -84,6 +84,10 @@ void llama_model_hy_v4_flash::load_arch_hparams(llama_model_loader & ml) {
         ml.get_key(LLM_KV_ATTENTION_INDEXER_KEY_LENGTH,        hparams.indexer_head_size);
         ml.get_key(LLM_KV_ATTENTION_INDEXER_KPOOL,             hparams.indexer_kpool);
         ml.get_key(LLM_KV_ATTENTION_INDEXER_KPOOL_SELECT_TAIL, hparams.indexer_kpool_select_tail, false);
+
+        // pooled keys live in their own cache, so a lid row holds only value | gate
+        hparams.indexer_kpool_compact = true;
+        hparams.indexer_kpool_row     = 2;
         ml.get_key_or_arr(LLM_KV_ATTENTION_INDEXER_TYPES, hparams.is_indexer_full_impl, hparams.n_layer(), false);
 
         // indexer.types says which layers own an indexer, none means no indexer
@@ -660,14 +664,14 @@ public:
         return mctx->get_lid()->get_n_kv()/kpool + n_seq_max;
     }
 
-    ggml_tensor * pool_cells    = nullptr; // I32 [n_pool]
+    ggml_tensor * pool_cells    = nullptr; // I32 [n_pool]                  ordinal of each pool's pooled row
     ggml_tensor * pool_idxs     = nullptr; // I32 [kpool, n_pool]
     ggml_tensor * pool_pos      = nullptr; // I32 [n_pool*n_pos_per_embd]
     ggml_tensor * pool_mask     = nullptr; // F16 [n_pool, n_tokens]
     ggml_tensor * tail_idxs     = nullptr; // I32 [kpool, n_tokens]
     ggml_tensor * new_pool_idxs = nullptr; // I32 [kpool, n_new]
     ggml_tensor * new_pool_flat = nullptr; // I32 [kpool*n_new]
-    ggml_tensor * new_pool_rep  = nullptr; // I64 [n_new]
+    ggml_tensor * new_pool_rep  = nullptr; // I64 [n_new]                  ordinal of each new pool's pooled row
     ggml_tensor * new_pool_pos  = nullptr; // I32 [n_pos_per_embd*n_new]
 
     const llama_kv_cache_dsa_context * mctx;
@@ -759,8 +763,8 @@ ggml_tensor * llama_model_hy_v4_flash::graph::build_pool_select(
 
     const int64_t n_idx_head = hparams.indexer_n_head;
     const int64_t n_idx      = hparams.indexer_head_size;
-    const int64_t n_row      = n_idx*hparams.indexer_kpool_row;
-    GGML_ASSERT(n_row == 3*n_idx);
+    GGML_ASSERT(hparams.indexer_kpool_row == 2);
+    const int64_t n_row      = 2*n_idx;
 
     const int64_t kpool      = hparams.indexer_kpool;
     const int64_t n_pool     = inp_pool->pool_idxs->ne[1];
@@ -782,9 +786,7 @@ ggml_tensor * llama_model_hy_v4_flash::graph::build_pool_select(
     ggml_tensor * ig = build_lora_mm(layer.indexer_kpool_gate, ik);
     cb(ig, "indexer_gate", il);
 
-    // the third slot of the lid row holds the pooled key, written once per completed pool
-    ggml_tensor * pzero = ggml_scale(ctx0, iv, 0.0f);
-    ggml_tensor * packed = ggml_reshape_3d(ctx0, ggml_concat(ctx0, ggml_concat(ctx0, iv, ig, 0), pzero, 0), n_row, 1, n_tokens);
+    ggml_tensor * packed = ggml_reshape_3d(ctx0, ggml_concat(ctx0, iv, ig, 0), n_row, 1, n_tokens);
     ggml_build_forward_expand(gf, mctx_lid->cpy_k(ctx0, packed, inp_dsa->get_k_idxs_lid(), il));
 
     auto kpool_cache = mctx_dsa->get_kpool_access(ctx0, il, n_idx);
