@@ -234,6 +234,11 @@ void llama_model_hy_v4_flash::load_arch_tensors(llama_model_loader &) {
         }
         // 118 GiB at the full size: read lazily, so only the rows a batch hashes to are faulted in
         per_layer_tok_embd = create_tensor(tn(LLM_TENSOR_PER_LAYER_TOKEN_EMBD, "weight"), {ple_head_dim, n_rows}, TENSOR_READ_LAZY);
+        // an FP8 table keeps its checkpoint bytes, so its per-tensor scale is applied after the gather
+        per_layer_tok_embd_s = create_tensor(tn(LLM_TENSOR_PER_LAYER_TOKEN_EMBD, "scale"), { 1 }, TENSOR_NOT_REQUIRED);
+        if (per_layer_tok_embd_s && per_layer_tok_embd_s->type != GGML_TYPE_F32) {
+            throw std::runtime_error(format("%s must be F32", per_layer_tok_embd_s->name));
+        }
     }
 
     // the MTP block is a sparse layer after the trunk, without hyper-connections
@@ -1039,6 +1044,9 @@ llama_model_hy_v4_flash::graph::graph(const llama_model & model, const llm_graph
         engram_valid.push_back(valid);
 
         ggml_tensor * rows = ggml_get_rows(ctx0, model.per_layer_tok_embd, ids);
+        if (model.per_layer_tok_embd_s) {
+            rows = ggml_scale(ctx0, rows, model.per_layer_tok_embd_scale);
+        }
         rows = ggml_reshape_3d(ctx0, rows, hparams.ple_head_dim, n_cols, n_tokens);
         cb(rows, "engram_rows", il);
         ggml_build_forward_expand(gf, rows);
