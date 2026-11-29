@@ -3269,6 +3269,10 @@ ggml_type llama_kv_cache_context::type_v() const {
 }
 
 ggml_tensor * llama_kv_cache_context::get_k(ggml_context * ctx, int32_t il) const {
+    return get_k(ctx, il, n_kv);
+}
+
+ggml_tensor * llama_kv_cache_context::get_k(ggml_context * ctx, int32_t il, uint32_t n_kv) const {
     return kv->get_k(ctx, il, n_kv, sinfos[i_cur]);
 }
 

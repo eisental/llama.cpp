@@ -4,6 +4,7 @@
 #include "llama-kv-cache-dsa.h"
 #include "llama-kv-cache-dsa-iswa.h"
 
+#include <algorithm>
 #include <cmath>
 
 // hy_v4 iHC, gated MLA and sinks, plus: sparse and sliding-window layers over one MLA geometry,
@@ -14,6 +15,11 @@ static constexpr int64_t HY_V4_FLASH_ENGRAM_DEAD = -1;
 
 // the reference Engram norms leave eps unset, so they use the fp32 machine epsilon, not rms_norm_eps
 static constexpr float HY_V4_FLASH_ENGRAM_EPS = 1.1920929e-07f;
+
+// pad n_kv so the graph can be reused across decode tokens
+static uint32_t hy4_n_kv_pad(uint32_t n_kv, int64_t n_ctx) {
+    return std::min<uint32_t>((uint32_t) n_ctx, (uint32_t) GGML_PAD(n_kv, 256));
+}
 
 // the weights keep the reference's interleaved rope pairs, the M-RoPE kernels need NeoX halves
 // q and k get the same reorder, so their dot product does not change
@@ -652,16 +658,18 @@ public:
     bool can_reuse(const llm_graph_params & params) override {
         mctx = static_cast<const llama_kv_cache_dsa_iswa_context *>(params.mctx)->get_dsa();
 
+        const uint32_t n_kv_pad = hy4_n_kv_pad(mctx->get_lid()->get_n_kv(), params.cparams.n_ctx);
+
         bool res = true;
-        res &= pool_idxs->ne[1] == n_pool(mctx, params.cparams.n_seq_max, kpool);
+        res &= pool_idxs->ne[1] == n_pool(n_kv_pad, params.cparams.n_seq_max, kpool);
         res &= tail_idxs->ne[1] == params.ubatch.n_tokens;
         res &= n_new == mctx->get_n_kpool_new();
         return res;
     }
 
-    // every cell can start a pool, plus one misaligned pool per sequence
-    static int64_t n_pool(const llama_kv_cache_dsa_context * mctx, uint32_t n_seq_max, uint32_t kpool) {
-        return mctx->get_lid()->get_n_kv()/kpool + n_seq_max;
+    // every cell can start a padded pool, plus one misaligned pool per sequence
+    static int64_t n_pool(uint32_t n_kv_pad, uint32_t n_seq_max, uint32_t kpool) {
+        return n_kv_pad/kpool + n_seq_max;
     }
 
     ggml_tensor * pool_cells    = nullptr; // I32 [n_pool]                  ordinal of each pool's pooled row
@@ -680,12 +688,11 @@ public:
 };
 
 llama_model_hy_v4_flash::llm_graph_input_pool * llama_model_hy_v4_flash::graph::build_inp_pool(
-        llm_graph_input_attn_k_dsa_iswa * inp_attn) {
+        llm_graph_input_attn_k_dsa_iswa * inp_attn, uint32_t n_kv_pad) {
     const auto * mctx_dsa = inp_attn->get_dsa()->mctx;
-    const auto * mctx_lid = mctx_dsa->get_lid();
 
     const uint32_t kpool  = hparams.indexer_kpool;
-    const int64_t  n_pool = llm_graph_input_pool::n_pool(mctx_dsa, cparams.n_seq_max, kpool);
+    const int64_t  n_pool = llm_graph_input_pool::n_pool(n_kv_pad, cparams.n_seq_max, kpool);
 
     auto inp = std::make_unique<llm_graph_input_pool>(mctx_dsa, kpool);
 
@@ -942,7 +949,8 @@ ggml_tensor * llama_model_hy_v4_flash::graph::build_attention(
 
         const int64_t n_sel = hparams.indexer_top_k;
 
-        ggml_tensor * k = mctx_mla->get_k(ctx0, il);
+        const uint32_t n_kv_pad = hy4_n_kv_pad(mctx_mla->get_n_kv(), cparams.n_ctx);
+        ggml_tensor * k = mctx_mla->get_k(ctx0, il, n_kv_pad);
         ggml_tensor * v = ggml_view_4d(ctx0, k, kv_lora_rank, k->ne[1], k->ne[2], k->ne[3], k->nb[1], k->nb[2], k->nb[3], 0);
 
         attn = build_attn_mha(Qcur, k, v, sel, nullptr, nullptr, nullptr, layer.attn_sinks, layer.wv_b, n_sel, kq_scale, il);
@@ -1016,9 +1024,12 @@ llama_model_hy_v4_flash::graph::graph(const llama_model & model, const llm_graph
     }
 
     // the sparse layers are in the DSA cache with their indexer, the sliding-window layers in the SWA cache
-    llm_graph_input_attn_k_dsa_iswa * inp_attn = build_attn_inp_k_dsa_iswa();
+    const auto * mctx_dsa_iswa = static_cast<const llama_kv_cache_dsa_iswa_context *>(mctx);
+    const uint32_t n_kv_pad = hy4_n_kv_pad(mctx_dsa_iswa->get_dsa()->get_lid()->get_n_kv(), n_ctx);
 
-    llm_graph_input_pool * inp_pool = build_inp_pool(inp_attn);
+    llm_graph_input_attn_k_dsa_iswa * inp_attn = build_attn_inp_k_dsa_iswa(n_kv_pad);
+
+    llm_graph_input_pool * inp_pool = build_inp_pool(inp_attn, n_kv_pad);
 
     ggml_tensor * inp_out_ids = build_inp_out_ids();
 

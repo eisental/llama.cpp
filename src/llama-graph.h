@@ -450,9 +450,11 @@ public:
     llm_graph_input_attn_k(
             const llama_hparams & hparams,
             const llama_cparams & cparams,
-            const llama_kv_cache_context * mctx) :
+            const llama_kv_cache_context * mctx,
+            bool raw_mask_reuse = false) :
         hparams(hparams),
         cparams(cparams),
+        raw_mask_reuse(raw_mask_reuse),
         mctx(mctx) {
     }
     ~llm_graph_input_attn_k() = default;
@@ -472,6 +474,7 @@ public:
 
     const llama_hparams hparams;
     const llama_cparams cparams;
+    const bool raw_mask_reuse;
 
     const llama_kv_cache_context * mctx;
 };
@@ -481,9 +484,11 @@ public:
     llm_graph_input_attn_k_dsa(
             const llama_hparams & hparams,
             const llama_cparams & cparams,
-            const llama_kv_cache_dsa_context * mctx) :
+            const llama_kv_cache_dsa_context * mctx,
+            uint32_t n_kv_pad = 0) :
         hparams(hparams),
         cparams(cparams),
+        n_kv_pad(n_kv_pad),
         mctx(mctx) {
     }
     ~llm_graph_input_attn_k_dsa() = default;
@@ -508,6 +513,7 @@ public:
 
     const llama_hparams hparams;
     const llama_cparams cparams;
+    const uint32_t n_kv_pad;
 
     const llama_kv_cache_dsa_context * mctx;
 };
@@ -1421,9 +1427,9 @@ struct llm_graph_context {
                   float   kq_scale,
                     int   il) const;
 
-    llm_graph_input_attn_k_dsa * build_attn_inp_k_dsa() const;
+    llm_graph_input_attn_k_dsa * build_attn_inp_k_dsa(uint32_t n_kv_pad = 0) const;
 
-    llm_graph_input_attn_k_dsa_iswa * build_attn_inp_k_dsa_iswa() const;
+    llm_graph_input_attn_k_dsa_iswa * build_attn_inp_k_dsa_iswa(uint32_t n_kv_pad = 0) const;
 
     llm_graph_input_attn_kv_msa * build_attn_inp_kv_msa(bool msa_enabled) const;
 
