@@ -1269,8 +1269,8 @@ struct mtmd_model_loader {
                         hparams.set_image_resize_algo(RESIZE_ALGO_BICUBIC, true); // HF processor replaces lanczos with bicubic
                         hparams.image_round_half_even = true;
                         hparams.image_resize_pad = PAD_NONE;
-                        hparams.ffn_op = FFN_GELU; // tanh gelu (bias_activation_fusion)
-                        log_ffn_op = "gelu";
+                        hparams.ffn_op = FFN_GELU_ERF;
+                        log_ffn_op = "gelu_erf";
                         get_u32(KEY_SPATIAL_MERGE_SIZE, hparams.n_merge, false);
                         if (hparams.n_merge == 0) {
                             throw std::runtime_error(mtmd_format("%s: spatial_merge_size must be > 0\n", __func__));
