@@ -1299,6 +1299,7 @@ struct mtmd_model_loader {
                     case PROJECTOR_TYPE_HY_V4_FLASH:
                     {
                         hparams.n_merge = 2;
+                        hparams.image_extra_cols = 1;
                         hparams.set_image_resize_algo(RESIZE_ALGO_BICUBIC, true); // HF processor replaces lanczos with bicubic
                         hparams.image_round_half_even = true;
                         hparams.image_resize_pad = PAD_NONE;
@@ -4762,7 +4763,7 @@ int mtmd_model::n_output_tokens_x(const mtmd_image_f32 * img) const {
         case PROJECTOR_TYPE_LFM3VL:
             return (img->nx() / params.patch_size) / 2;
         case PROJECTOR_TYPE_HY_V4_FLASH:
-            return (img->nx() / params.patch_size) / params.n_merge + 1; // +1 for newline
+            return (img->nx() / params.patch_size) / params.n_merge + params.image_extra_cols;
         case PROJECTOR_TYPE_STEP3VL:
         case PROJECTOR_TYPE_MINICPMV4_6:
         case PROJECTOR_TYPE_MINICPMV4_7:
@@ -5076,7 +5077,7 @@ int mtmd_model::n_output_tokens(const mtmd_image_f32 * img) const {
                 int merge = hparams.n_merge;
                 int ow = (img->nx() / patch_size) / merge;
                 int oh = (img->ny() / patch_size) / merge;
-                n_patches = (ow + 1) * oh;
+                n_patches = (ow + hparams.image_extra_cols) * oh;
             } break;
         case PROJECTOR_TYPE_DEEPSEEKOCR2:
         {

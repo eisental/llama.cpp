@@ -261,6 +261,9 @@ struct mtmd_hparams {
     // max image tokens of the model, set if set_default_max_tokens() lowered it, -1 otherwise
     int32_t model_image_max_tokens = -1;
 
+    // extra output columns emitted per merged row (hy4 appends a newline column)
+    int32_t image_extra_cols = 0;
+
     void set_image_resize_algo(resize_algo algo, bool torch = false) {
         GGML_ASSERT(!(torch && algo == RESIZE_ALGO_LANCZOS) && "torchvision has no lanczos");
         image_resize_algo = static_cast<resize_algo>(torch ? algo | RESIZE_ALGO_FLAG_TORCH : algo);
