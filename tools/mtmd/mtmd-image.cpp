@@ -116,6 +116,7 @@ struct img_tool {
         // applied before min/max_pixels, so min_pixels can push an edge back above longest_edge
         int longest_edge = 0; // 0 = disabled
         bool round_half_even = false; // Python round() instead of std::round
+        int extra_cols = 0; // extra output columns per row, in align_size units
     };
 
     // calculate the size of the **resized** image, while preserving the aspect ratio and
@@ -135,29 +136,59 @@ struct img_tool {
         auto ceil_by_factor  = [f = opts.align_size](float x) { return static_cast<int>(std::ceil(x / static_cast<float>(f))) * f; };
         auto floor_by_factor = [f = opts.align_size](float x) { return static_cast<int>(std::floor(x / static_cast<float>(f))) * f; };
 
-        int w_bar, h_bar;
-        if (opts.longest_edge > 0) {
-            const float scale = std::min(static_cast<float>(opts.longest_edge) / width,
-                                          static_cast<float>(opts.longest_edge) / height);
-            w_bar = ceil_by_factor(width  * scale);
-            h_bar = ceil_by_factor(height * scale);
-        } else {
-            // always align up first
-            w_bar = std::max(opts.align_size, round_by_factor(width));
-            h_bar = std::max(opts.align_size, round_by_factor(height));
+        int max_pixels = opts.max_pixels;
+        const auto calc = [&]() -> mtmd_image_size {
+            int w_bar, h_bar;
+            if (opts.longest_edge > 0) {
+                const float scale = std::min(static_cast<float>(opts.longest_edge) / width,
+                                              static_cast<float>(opts.longest_edge) / height);
+                w_bar = ceil_by_factor(width  * scale);
+                h_bar = ceil_by_factor(height * scale);
+            } else {
+                // always align up first
+                w_bar = std::max(opts.align_size, round_by_factor(width));
+                h_bar = std::max(opts.align_size, round_by_factor(height));
+            }
+
+            if (max_pixels > 0 && h_bar * w_bar > max_pixels) {
+                const auto beta = std::sqrt(static_cast<float>(height) * width / max_pixels);
+                h_bar = std::max(opts.align_size, floor_by_factor(height / beta));
+                w_bar = std::max(opts.align_size, floor_by_factor(width  / beta));
+            } else if (opts.min_pixels > 0 && h_bar * w_bar < opts.min_pixels) {
+                const auto beta = std::sqrt(static_cast<float>(opts.min_pixels) / (static_cast<float>(height) * width));
+                h_bar = ceil_by_factor(height * beta);
+                w_bar = ceil_by_factor(width * beta);
+            }
+
+            return {w_bar, h_bar};
+        };
+
+        mtmd_image_size result = calc();
+        const int area = opts.align_size * opts.align_size;
+        if (opts.extra_cols > 0 && opts.max_pixels >= area) {
+            const int max_tokens = opts.max_pixels / area;
+            const int min_tokens = opts.min_pixels / area;
+            while (true) {
+                const int nx = result.width / opts.align_size;
+                const int ny = result.height / opts.align_size;
+                const int n_tokens = (nx + opts.extra_cols) * ny;
+                if (n_tokens <= max_tokens) {
+                    break;
+                }
+
+                const int n_tokens_raw = nx * ny;
+                const int n_tokens_new = std::max(std::max(1, min_tokens), n_tokens_raw - (n_tokens - max_tokens));
+                if (n_tokens_new >= n_tokens_raw) {
+                    LOG_WRN("%s: cannot fit image in %d output tokens, using %d\n", __func__, max_tokens, n_tokens);
+                    break;
+                }
+
+                max_pixels = n_tokens_new * area;
+                result = calc();
+            }
         }
 
-        if (opts.max_pixels > 0 && h_bar * w_bar > opts.max_pixels) {
-            const auto beta = std::sqrt(static_cast<float>(height) * width / opts.max_pixels);
-            h_bar = std::max(opts.align_size, floor_by_factor(height / beta));
-            w_bar = std::max(opts.align_size, floor_by_factor(width  / beta));
-        } else if (opts.min_pixels > 0 && h_bar * w_bar < opts.min_pixels) {
-            const auto beta = std::sqrt(static_cast<float>(opts.min_pixels) / (static_cast<float>(height) * width));
-            h_bar = ceil_by_factor(height * beta);
-            w_bar = ceil_by_factor(width * beta);
-        }
-
-        return {w_bar, h_bar};
+        return result;
     }
 
     // draw src image into dst image at offset (offset_x, offset_y)
@@ -804,6 +835,7 @@ mtmd_image_size mtmd_image_preprocessor_dyn_size::get_target_size(const mtmd_hpa
             /* max_pixels      */ hparams.image_max_pixels,
             /* longest_edge    */ 0,
             /* round_half_even */ hparams.image_round_half_even,
+            /* extra_cols      */ hparams.image_extra_cols,
         });
 }
 
