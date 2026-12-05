@@ -2945,6 +2945,7 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             if (!ggml_cuda_op_internal(ctx, dst)) {
                 return false;
             }
+            break;
         case GGML_OP_TOP_K_ROWS:
             ggml_cuda_op_top_k_rows(ctx, dst);
             break;
