@@ -10,6 +10,7 @@ The experts can also be in a CPU buffer that is not host memory, for example a b
 | `--moe-cache-host-mib N` | host RAM tier in MiB between the cache and the model files, split among the GPUs like the cache (default: 0, disabled) |
 | `--moe-cache-cpu-share F` | share of the cache misses computed on the CPU from the host experts instead of uploaded, once the cache is full (default: 0) |
 | `--moe-cache-fit` | pick the arguments that are not given, see [Picking the arguments](#picking-the-arguments) |
+| `--moe-cache-direct-io MODE` | how the unpinned mmap'd host experts are read from the model files: `auto` (default), `on`, `off` or `large` (see "Models larger than the RAM") |
 
 `--moe-cache-host-mib` adds an LRU tier in pinned host memory between the cache and the model files, for models that do not fit in RAM. Use it with `--moe-cache-mib` or `--moe-cache-fit`. It is allocated in chunks of up to 512 MiB, in pageable memory when pinning fails, and cut to the chunks that could be allocated. A miss of the cache that the tier holds is uploaded from it without a read of the model files. A miss of both is read from the mmap'd experts into a slot of the tier, and uploaded from there. The tier takes its RAM from the page cache: direct I/O (see below) is used when the experts do not fit in the RAM that the tier leaves. Layers whose experts are already in pinned memory (`-lm none`, `-lm mlock`, `-lm dio`) or all fit in the cache do not use the tier. Large batches (prompt processing) use the tier too: an expert that the tier has is uploaded from it, an expert that is read from the model files gets an unused slot of the tier, or else the slot of an expert that the cache also has. Large batches replace no other expert. The CPU share reads the mmap'd experts.
 
@@ -33,8 +34,9 @@ So when the unpinned mmap'd host experts are more than 1.2 times the available m
 
 Closer to the limit, the page cache still holds most of the experts used in decode, so mmap stays faster there. To override the choice:
 
-- `LLAMA_MOE_CACHE_DIRECT_IO=0` keeps the reads through mmap
-- `LLAMA_MOE_CACHE_DIRECT_IO=1` uses direct I/O for the unpinned experts whatever the model size
+- `--moe-cache-direct-io off` keeps the reads through mmap
+- `--moe-cache-direct-io on` uses direct I/O for the unpinned experts whatever the model size
+- `--moe-cache-direct-io large` uses direct I/O for the experts uploaded for large batches (prompt processing) and mmap for the cache misses of small batches, so the page cache serves the decode misses and the large batches do not evict them
 
 ## Picking the arguments
 

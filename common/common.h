@@ -645,6 +645,7 @@ struct common_params {
         bool cpu_share     = false;
         bool host_size     = false;
     } moe_cache_fit_keep;
+    enum llama_moe_cache_direct_io moe_cache_direct_io = LLAMA_MOE_CACHE_DIRECT_IO_AUTO; // how to read the mmap'd MoE experts from the model files
 
     common_conversation_mode conversation_mode = COMMON_CONVERSATION_MODE_AUTO;
 
