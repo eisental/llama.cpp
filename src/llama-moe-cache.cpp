@@ -1168,6 +1168,7 @@ struct llama_moe_cache::impl {
     } hp;
 
     std::unique_ptr<moe_cache_reader> reader;
+    bool direct_io_small = true; // false when only large batches use direct I/O, small cache misses read through mmap
     std::vector<moe_cache_reader::range> uploads;
     moe_cache_pins pins;
     std::vector<uint8_t> staging; // see read_upload
@@ -1217,7 +1218,7 @@ struct llama_moe_cache::impl {
 
     int32_t n_layer_main = 0; // without the nextn layers
 
-    impl(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share) :
+    impl(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share, enum llama_moe_cache_direct_io direct_io_mode) :
             n_expert_used(model.hparams.n_expert_used_max()), layers(model.layers.size()), cpu_share(std::clamp(cpu_share, 0.0f, 1.0f)),
             n_layer_main((int32_t) model.hparams.n_layer()) {
         for (size_t i = 0; i < backends.size(); ++i) {
@@ -1603,8 +1604,7 @@ struct llama_moe_cache::impl {
                 }
             }
             if (mapped > 0) {
-                const char * env_direct_io = getenv("LLAMA_MOE_CACHE_DIRECT_IO");
-                const size_t mem_after     = llama_moe_cache_mem_available();
+                const size_t mem_after = llama_moe_cache_mem_available();
                 size_t mem_avail = mem_after;
                 if (mem_after > 0) {
                     // on Windows WDDM, cudaHostRegister defers locking pages until first GPU use
@@ -1612,14 +1612,23 @@ struct llama_moe_cache::impl {
                     const size_t deferred = newly_pinned > dropped ? newly_pinned - dropped : 0;
                     mem_avail = mem_after > deferred ? mem_after - deferred : 0;
                 }
-                bool direct_io = mem_after > 0 && (double) mapped > 1.2*(double) mem_avail;
-                if (env_direct_io != nullptr && *env_direct_io != '\0') {
-                    direct_io = atoi(env_direct_io) != 0;
+                bool use_direct_io = false;
+                switch (direct_io_mode) {
+                    case LLAMA_MOE_CACHE_DIRECT_IO_AUTO:
+                        use_direct_io = mem_after > 0 && (double) mapped > 1.2*(double) mem_avail;
+                        break;
+                    case LLAMA_MOE_CACHE_DIRECT_IO_OFF:
+                        break;
+                    case LLAMA_MOE_CACHE_DIRECT_IO_ON:
+                    case LLAMA_MOE_CACHE_DIRECT_IO_LARGE:
+                        use_direct_io = true;
+                        break;
                 }
+                direct_io_small = direct_io_mode != LLAMA_MOE_CACHE_DIRECT_IO_LARGE;
                 LLAMA_LOG_INFO("%s: %.2f GiB of %smmap'd host experts, %.2f GiB of memory available, direct I/O %s%s\n", __func__,
-                    mapped/1024.0/1024.0/1024.0, pins.empty() ? "" : "unpinned ", mem_avail/1024.0/1024.0/1024.0, direct_io ? "on" : "off",
-                    env_direct_io != nullptr && *env_direct_io != '\0' ? " (LLAMA_MOE_CACHE_DIRECT_IO)" : "");
-                if (direct_io) {
+                    mapped/1024.0/1024.0/1024.0, pins.empty() ? "" : "unpinned ", mem_avail/1024.0/1024.0/1024.0, use_direct_io ? "on" : "off",
+                    use_direct_io && !direct_io_small ? " (large batches only)" : "");
+                if (use_direct_io) {
                     std::vector<ggml_backend_t> cache_backends;
                     for (const device & d : devices) {
                         if (d.host_bytes > 0) {
@@ -2530,7 +2539,7 @@ struct llama_moe_cache::impl {
             const ggml_tensor * w    = l.experts[ip];
             ggml_tensor       * bank = g.banks[ip];
             const size_t expert_size = w->nb[2];
-            const bool use_reader    = reader && !pins.has(w);
+            const bool use_reader    = reader && direct_io_small && !pins.has(w);
             for (size_t i = 0; i < fills.size();) {
                 size_t n = 1;
                 while (i + n < fills.size() && fills[i + n].expert == fills[i].expert + (int32_t) n && fills[i + n].slot == fills[i].slot + (int32_t) n) {
@@ -2993,8 +3002,8 @@ struct llama_moe_cache::impl {
     }
 };
 
-llama_moe_cache::llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share) :
-    pimpl(new impl(model, no_alloc, backends, bufts, size, cpu_share)) {
+llama_moe_cache::llama_moe_cache(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share, enum llama_moe_cache_direct_io direct_io) :
+    pimpl(new impl(model, no_alloc, backends, bufts, size, cpu_share, direct_io)) {
 }
 
 llama_moe_cache::~llama_moe_cache() = default;

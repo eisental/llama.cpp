@@ -224,6 +224,13 @@ extern "C" {
         LLAMA_LAZY_MODE_ON   = 2, // read the rows of tensors marked by the arch on demand (requires mmap)
     };
 
+    enum llama_moe_cache_direct_io {
+        LLAMA_MOE_CACHE_DIRECT_IO_AUTO  = 0, // direct I/O when the unpinned mmap'd host experts do not fit in memory
+        LLAMA_MOE_CACHE_DIRECT_IO_OFF   = 1, // read through mmap
+        LLAMA_MOE_CACHE_DIRECT_IO_ON    = 2, // direct I/O for all uploads
+        LLAMA_MOE_CACHE_DIRECT_IO_LARGE = 3, // direct I/O for large batches, mmap for the cache misses of small batches
+    };
+
     enum llama_context_type {
         LLAMA_CONTEXT_TYPE_DEFAULT = 0,
         LLAMA_CONTEXT_TYPE_MTP     = 1,
@@ -409,6 +416,7 @@ extern "C" {
 
         size_t moe_cache_size;      // device cache in bytes for the experts kept in host memory, split among the devices like the layers, 0 = disabled [EXPERIMENTAL]
         float  moe_cache_cpu_share; // share of the MoE cache misses computed on the CPU instead of uploaded, 0 = all uploaded [EXPERIMENTAL]
+        enum llama_moe_cache_direct_io moe_cache_direct_io; // how to read the unpinned mmap'd host experts from the model files [EXPERIMENTAL]
 
         // directory for a file that holds the K/V of the sparse attention layers, mapped to host memory, nullptr = off
         // Linux and macOS only [EXPERIMENTAL]

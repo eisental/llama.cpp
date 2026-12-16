@@ -2888,6 +2888,21 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_MOE_CACHE_FIT"));
     add_opt(common_arg(
+        {"--moe-cache-direct-io"}, "MODE",
+        "read the mmap'd MoE experts from the model files with direct I/O (default: auto)\n"
+        "- auto: direct I/O when the experts do not fit in memory\n"
+        "- on: direct I/O for all uploads\n"
+        "- off: read through mmap\n"
+        "- large: direct I/O for large batches, through mmap for the cache misses of small batches",
+        [](common_params & params, const std::string & value) {
+            /**/ if (value == "auto")                    { params.moe_cache_direct_io = LLAMA_MOE_CACHE_DIRECT_IO_AUTO;  }
+            else if (value == "off" || value == "0")   { params.moe_cache_direct_io = LLAMA_MOE_CACHE_DIRECT_IO_OFF;   }
+            else if (value == "on"  || value == "1")   { params.moe_cache_direct_io = LLAMA_MOE_CACHE_DIRECT_IO_ON;    }
+            else if (value == "large")                  { params.moe_cache_direct_io = LLAMA_MOE_CACHE_DIRECT_IO_LARGE; }
+            else { throw std::invalid_argument("invalid value"); }
+        }
+    ).set_env("LLAMA_MOE_CACHE_DIRECT_IO"));
+    add_opt(common_arg(
         {"-ncffn", "--n-cpu-ffn"}, "N",
         "keep the dense FFN weights of the first N layers in the CPU\n"
         "(dense models; for MoE expert weights use --n-cpu-moe)",
