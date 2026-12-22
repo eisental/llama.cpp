@@ -593,9 +593,9 @@ struct moe_cache_reader {
         uint8_t       * host_dst = nullptr; // optional persistent host copy
     };
 
-    static constexpr int32_t n_threads = 8;
+    static constexpr int32_t n_threads = 4; // default, LLAMA_MOE_CACHE_STAGE_THREADS overrides
     static constexpr size_t  slot_size = 2ull*1024*1024; // per read
-    static constexpr int32_t n_slots   = 4*n_threads;    // per device, so that the reads run ahead of the uploads
+    static constexpr int32_t n_slots   = 32;             // per device, so that the reads run ahead of the uploads
 
 #ifdef _WIN32
     using native_file = HANDLE; // opened for overlapped I/O, so that the reads of the threads run concurrently
@@ -628,6 +628,7 @@ struct moe_cache_reader {
         size_t          skew;   // of src in buf
         size_t          n;      // bytes uploaded
         bool            mapped; // staged with memcpy instead of direct I/O
+        int32_t         slot;   // slot of buf in the stage, -1 until dispatched
     };
 
     struct slot {
@@ -645,21 +646,26 @@ struct moe_cache_reader {
     std::vector<file> files;
     std::unordered_map<ggml_backend_t, stage> stages;
     bool   ok    = true; // false after a failed read, then the uploads read through mmap
+    bool   ready_order = true; // upload mapped pieces in completion order, LLAMA_MOE_CACHE_READY_ORDER=0 keeps piece order
     size_t bytes        = 0; // read with direct I/O
     size_t staged_bytes = 0; // copied from the mmap into the slots
 
-    // the workers read pieces[n_taken, n_ready), the calling thread uploads them in order
+    // the workers read pieces[n_taken, n_ready), the calling thread uploads them
     std::vector<std::thread> workers;
     std::mutex mutex;
     std::condition_variable cv_work;
     std::condition_variable cv_done;
     std::vector<piece>   pieces;
     std::vector<uint8_t> state; // of each piece: 0 = pending, 1 = read, 2 = failed
+    std::vector<size_t>  ready; // completed pieces in completion order
+    size_t ready_pos = 0;
     size_t n_ready = 0;
     size_t n_taken = 0;
     bool   stop    = false;
 
     moe_cache_reader(const llama_model & model, const std::vector<ggml_backend_t> & backends) {
+        const char * env_ready_order = getenv("LLAMA_MOE_CACHE_READY_ORDER");
+        ready_order = env_ready_order == nullptr || atoi(env_ready_order) != 0;
 #if defined(__linux__) || defined(_WIN32) || defined(__APPLE__)
         size_t align_max = 1;
         for (const auto & m : model.get_mappings()) {
@@ -729,10 +735,18 @@ struct moe_cache_reader {
                 st.slots.push_back({ base + i*slot_size, ggml_backend_event_new(dev), false });
             }
         }
-        for (int32_t i = 0; i < n_threads; ++i) {
+        int32_t n_workers = n_threads;
+        if (const char * env_threads = getenv("LLAMA_MOE_CACHE_STAGE_THREADS")) {
+            const int32_t v = atoi(env_threads);
+            if (v > 0 && v <= n_slots) {
+                n_workers = v;
+            }
+        }
+        for (int32_t i = 0; i < n_workers; ++i) {
             workers.emplace_back([this] { worker(); });
         }
-        LLAMA_LOG_INFO("%s: reading the uploaded experts with direct I/O, %d threads, %d pinned slots of %zu MiB per device\n", __func__, n_threads, n_slots, slot_size/1024/1024);
+        LLAMA_LOG_INFO("%s: reading the uploaded experts with direct I/O, %d threads, %d pinned slots of %zu MiB per device\n", __func__, n_workers, n_slots, slot_size/1024/1024);
+        LLAMA_LOG_INFO("%s: uploading the staged pieces in %s order\n", __func__, ready_order ? "completion" : "piece");
 #else
         GGML_UNUSED(model);
         GGML_UNUSED(backends);
@@ -844,6 +858,7 @@ struct moe_cache_reader {
             }
             lock.lock();
             state[i] = res ? 1 : 2;
+            ready.push_back(i);
             cv_done.notify_all();
         }
     }
@@ -878,7 +893,7 @@ struct moe_cache_reader {
                 for (size_t done = 0; done < r.size; ) {
                     const size_t n = std::min(r.size - done, slot_size);
                     pieces.push_back({ invalid_fd, 0, n, n, 1, nullptr, r.dst, r.offs + done, r.src + done,
-                        r.host_dst != nullptr ? r.host_dst + done : nullptr, 0, n, true });
+                        r.host_dst != nullptr ? r.host_dst + done : nullptr, 0, n, true, -1 });
                     done += n;
                 }
                 continue;
@@ -897,31 +912,89 @@ struct moe_cache_reader {
                 const size_t n_read = GGML_PAD(skew + n, f->align);
                 const size_t start  = offs - skew;
                 pieces.push_back({ f->fd, start, n_read, std::min(n_read, f->size - start), f->align, nullptr, r.dst, r.offs + done, r.src + done,
-                    r.host_dst != nullptr ? r.host_dst + done : nullptr, skew, n, false });
+                    r.host_dst != nullptr ? r.host_dst + done : nullptr, skew, n, false, -1 });
                 done += n;
             }
         }
         {
             std::lock_guard<std::mutex> lock(mutex);
             state.assign(pieces.size(), 0);
+            ready.clear();
+            ready_pos = 0;
             n_ready = 0;
             n_taken = 0;
+        }
+
+        auto wait_slot = [&](slot & s) {
+            if (s.busy) {
+                if (s.event) {
+                    ggml_backend_event_synchronize(s.event);
+                } else {
+                    ggml_backend_synchronize(backend);
+                }
+                s.busy = false;
+            }
+        };
+
+        if (mapped && ready_order && pieces.size() <= st.slots.size()) {
+            // every piece gets a free slot, so the DMAs can follow the completion order
+            for (size_t i = 0; i < pieces.size(); ++i) {
+                const size_t si = (st.next + i) % st.slots.size();
+                slot & s = st.slots[si];
+                wait_slot(s);
+                pieces[i].buf = s.data;
+                pieces[i].slot = (int32_t) si;
+                {
+                    std::lock_guard<std::mutex> lock(mutex);
+                    n_ready = i + 1;
+                }
+                cv_work.notify_one();
+            }
+
+            for (size_t n_issued = 0; n_issued < pieces.size(); ++n_issued) {
+                size_t i;
+                {
+                    std::unique_lock<std::mutex> lock(mutex);
+                    cv_done.wait(lock, [&] { return ready_pos < ready.size(); });
+                    i = ready[ready_pos++];
+                }
+                piece & p = pieces[i];
+                if (state[i] == 2 && ok) {
+                    LLAMA_LOG_WARN("%s: direct I/O read failed, reading the experts through mmap from now on\n", __func__);
+                    ok = false;
+                }
+                const uint8_t * data = state[i] == 1 ? p.buf + p.skew : p.src;
+                if (p.host_dst != nullptr) {
+                    memcpy(p.host_dst, data, p.n);
+                }
+                ggml_backend_tensor_set_async(backend, p.dst, data, p.dst_offs, p.n);
+                if (state[i] == 1) {
+                    slot & s = st.slots[p.slot];
+                    if (s.event) {
+                        ggml_backend_event_record(s.event, backend);
+                    }
+                    s.busy = true;
+                    if (p.mapped) {
+                        staged_bytes += p.n;
+                    } else {
+                        bytes += p.n;
+                    }
+                }
+            }
+
+            st.next = (st.next + pieces.size()) % st.slots.size();
+            return;
         }
 
         // keep up to n_slots reads in flight, a slot is reused once the upload from it is done
         size_t n_disp = 0;
         for (size_t i = 0; i < pieces.size(); ++i) {
             while ((mapped || ok) && n_disp < pieces.size() && n_disp < i + st.slots.size()) {
-                slot & s = st.slots[(st.next + n_disp) % st.slots.size()];
-                if (s.busy) {
-                    if (s.event) {
-                        ggml_backend_event_synchronize(s.event);
-                    } else {
-                        ggml_backend_synchronize(backend);
-                    }
-                    s.busy = false;
-                }
+                const size_t si = (st.next + n_disp) % st.slots.size();
+                slot & s = st.slots[si];
+                wait_slot(s);
                 pieces[n_disp].buf = s.data;
+                pieces[n_disp].slot = (int32_t) si;
                 {
                     std::lock_guard<std::mutex> lock(mutex);
                     n_ready = ++n_disp;
@@ -944,7 +1017,7 @@ struct moe_cache_reader {
             }
             ggml_backend_tensor_set_async(backend, p.dst, data, p.dst_offs, p.n);
             if (p.buf != nullptr && state[i] == 1) {
-                slot & s = st.slots[(st.next + i) % st.slots.size()];
+                slot & s = st.slots[p.slot];
                 if (s.event) {
                     ggml_backend_event_record(s.event, backend);
                 }
