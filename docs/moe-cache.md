@@ -35,7 +35,7 @@ Closer to the limit, the page cache still holds most of the experts used in deco
 - `--moe-cache-direct-io on` uses direct I/O for the unpinned experts whatever the model size
 - `--moe-cache-direct-io large` uses direct I/O for the experts uploaded for large batches (prompt processing) and mmap for the cache misses of small batches, so the page cache serves the decode misses and the large batches do not evict them
 
-With `large`, the mmap reads of small batches are staged through the same pinned ring, so the upload uses pinned DMA instead of a pageable copy from the mmap'd pages (`LLAMA_MOE_CACHE_STAGE_MAPPED=0` turns the staging off).
+With `large`, the mmap reads of small batches are staged through the same pinned ring, so the upload uses pinned DMA instead of a pageable copy from the mmap'd pages (`LLAMA_MOE_CACHE_STAGE_MAPPED=0` turns the staging off). The staged pieces are uploaded in completion order (`LLAMA_MOE_CACHE_READY_ORDER=0` uses piece order instead); the reader uses 4 threads by default (`LLAMA_MOE_CACHE_STAGE_THREADS` overrides the count).
 
 ## Picking the arguments
 
