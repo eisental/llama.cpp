@@ -1170,6 +1170,38 @@ static struct ggml_tensor * ggml_dup_tensor_layout(struct ggml_context * ctx, co
     return dup;
 }
 
+// check if src can be a view into a copy of prev
+static bool ggml_tensor_view_fits(const struct ggml_tensor * prev, const struct ggml_tensor * src, size_t * view_offs) {
+    const struct ggml_tensor * prev_base = prev->view_src ? prev->view_src : prev;
+    const struct ggml_tensor * src_base  = src->view_src  ? src->view_src  : src;
+    if (prev_base != src_base || prev->type != src->type) {
+        return false;
+    }
+    const size_t prev_offs = prev->view_src ? prev->view_offs : 0;
+    const size_t src_offs  = src->view_src  ? src->view_offs  : 0;
+    if (src_offs < prev_offs) {
+        return false;
+    }
+    if (src->nb[0] != ggml_type_size(src->type) || prev->nb[0] != src->nb[0]) {
+        return false;
+    }
+    if (src->ne[0] > prev->ne[0]) {
+        return false;
+    }
+    for (int i = 1; i < GGML_MAX_DIMS; i++) {
+        if (src->ne[i] > prev->ne[i] || src->nb[i] != prev->nb[i]) {
+            return false;
+        }
+    }
+    const size_t offs = src_offs - prev_offs;
+    const size_t prev_nbytes = ggml_nbytes(prev);
+    if (offs > prev_nbytes || ggml_nbytes(src) > prev_nbytes - offs) {
+        return false;
+    }
+    *view_offs = offs;
+    return true;
+}
+
 static bool ggml_is_view_op(enum ggml_op op) {
     return op == GGML_OP_VIEW || op == GGML_OP_RESHAPE || op == GGML_OP_PERMUTE || op == GGML_OP_TRANSPOSE;
 }
@@ -1873,27 +1905,62 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                         }
                     }
                     // create a copy of the input in the split's backend
+                    bool reused_view = false;
+                    int prev_input_id = -1;
                     if (new_copy) {
                         ggml_backend_t backend = sched->backends[cur_backend_id];
-                        for (int c = 0; c < sched->n_copies; c++) {
-                            struct ggml_tensor * tensor_copy = ggml_dup_tensor_layout(sched->ctx, src);
-                            if (is_split_host_copy) {
-                                ggml_format_name(tensor_copy, "%s#%s#s%d", ggml_backend_name(backend), src->name, i_split);
-                            } else {
+                        size_t view_offs = 0;
+                        // a view of the same tensor (e.g. V in MLA K/V) can share the first copy
+                        if (!is_split_host_copy) {
+                            for (int k = 0; k < split->n_inputs; k++) {
+                                if (split->inputs[k].is_split_copy) {
+                                    continue;
+                                }
+                                if (ggml_tensor_view_fits(split->inputs[k].tensor, src, &view_offs)) {
+                                    prev_input_id = k;
+                                    break;
+                                }
+                            }
+                        }
+                        if (prev_input_id >= 0) {
+                            struct ggml_tensor * prev = split->inputs[prev_input_id].tensor;
+                            const size_t prev_id = hash_id(prev);
+                            for (int c = 0; c < sched->n_copies; c++) {
+                                struct ggml_tensor * prev_copy = tensor_id_copy(prev_id, cur_backend_id, c);
+                                GGML_ASSERT(prev_copy != NULL);
+                                struct ggml_tensor * tensor_copy = ggml_view_4d(sched->ctx, prev_copy,
+                                        src->ne[0], src->ne[1], src->ne[2], src->ne[3],
+                                        src->nb[1], src->nb[2], src->nb[3], view_offs);
                                 ggml_format_name(tensor_copy, "%s#%s#%d", ggml_backend_name(backend), src->name, c);
+                                tensor_id_copy(src_id, cur_backend_id, c) = tensor_copy;
+                                SET_CAUSE(tensor_copy, "4.vcp");
                             }
-                            if (sched->n_copies > 1) {
-                                ggml_set_input(tensor_copy);
-                                ggml_set_output(tensor_copy); // prevent ggml-alloc from overwriting the tensor
+                            reused_view = true;
+                        } else {
+                            for (int c = 0; c < sched->n_copies; c++) {
+                                struct ggml_tensor * tensor_copy = ggml_dup_tensor_layout(sched->ctx, src);
+                                if (is_split_host_copy) {
+                                    ggml_format_name(tensor_copy, "%s#%s#s%d", ggml_backend_name(backend), src->name, i_split);
+                                } else {
+                                    ggml_format_name(tensor_copy, "%s#%s#%d", ggml_backend_name(backend), src->name, c);
+                                }
+                                if (sched->n_copies > 1) {
+                                    ggml_set_input(tensor_copy);
+                                    ggml_set_output(tensor_copy); // prevent ggml-alloc from overwriting the tensor
+                                }
+                                tensor_id_copy(src_id, cur_backend_id, c) = tensor_copy;
+                                SET_CAUSE(tensor_copy, "4.cpy");
                             }
-                            tensor_id_copy(src_id, cur_backend_id, c) = tensor_copy;
-                            SET_CAUSE(tensor_copy, "4.cpy");
                         }
                         int n_inputs = split->n_inputs++;
                         if (n_inputs >= split->inputs_capacity) {
                             ggml_backend_sched_split_inputs_grow(split);
                         }
-                        split->inputs[n_inputs] = { src, tensor_id_copy(src_id, cur_backend_id, 0), is_split_host_copy, false };
+                        split->inputs[n_inputs] = { src, tensor_id_copy(src_id, cur_backend_id, 0), is_split_host_copy || reused_view, false };
+                        if (reused_view && (node->flags & GGML_TENSOR_FLAG_COMPUTE)) {
+                            struct ggml_tensor * prev = split->inputs[prev_input_id].tensor;
+                            sched->hv_tensor_requires_copy[hash_id(prev)] = true;
+                        }
                         split_input_id = n_inputs;
                     }
                     // inputs of nodes that are not computed (e.g. the unselected branches of ggml_build_forward_select)
@@ -1902,7 +1969,7 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                         if (is_split_host_copy) {
                             GGML_ASSERT(split_input_id >= 0);
                             split->inputs[split_input_id].requires_copy = true;
-                        } else {
+                        } else if (!reused_view) {
                             sched->hv_tensor_requires_copy[src_id] = true;
                         }
                     }
