@@ -630,6 +630,7 @@ struct common_params {
     ggml_type cache_type_v_swa = GGML_TYPE_COUNT; // KV cache data type for the V of the SWA layers, COUNT = same as cache_type_v
 
     size_t moe_cache_size      = 0;     // GPU cache size in bytes for the MoE experts kept in the CPU, split among the GPUs like the layers
+    size_t moe_cache_host_size = 0;     // host cache size in bytes for routed MoE experts read from the model files
     float  moe_cache_cpu_share = 0.0f;  // share of the MoE cache misses computed on the CPU instead of uploaded
     bool   moe_cache_fit       = false; // pick the MoE cache parameters that are not set, see common_moe_cache_fit
 
@@ -643,6 +644,7 @@ struct common_params {
         bool n_ubatch      = false;
         bool n_batch       = false;
         bool cpu_share     = false;
+        bool host_size     = false;
     } moe_cache_fit_keep;
     enum llama_moe_cache_direct_io moe_cache_direct_io = LLAMA_MOE_CACHE_DIRECT_IO_AUTO; // how to read the mmap'd MoE experts from the model files
 
